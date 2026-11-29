@@ -1,4 +1,5 @@
+protocol/Message.class
 network/Discovery.class
 Main.class
-protocol/Message.class
 coordination/Resolver.class
+ui/SudokuController.class
