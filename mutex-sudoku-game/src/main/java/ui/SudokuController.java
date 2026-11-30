@@ -18,7 +18,6 @@ import javafx.scene.layout.VBox;
 /**
  * Controller for the game screen.
  * Builds the board and the side panel and reacts to clicks and key presses.
- * The rules of the game are handled by {@link SudokuGame}, this class only shows its current state.
  */
 public class SudokuController {
 
