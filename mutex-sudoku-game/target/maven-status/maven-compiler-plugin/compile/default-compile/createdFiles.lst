@@ -1,8 +1,6 @@
+protocol/Message.class
+ui/SudokuController$1.class
 network/Discovery.class
 Main.class
-game/PuzzleGenerator.class
-game/Board.class
-protocol/Message.class
 coordination/Resolver.class
-game/GameState.class
-game/Validator.class
+ui/SudokuController.class
