@@ -1,14 +1,13 @@
 package protocol;
 
 /**
- * Alle Nachrichtentypen des Protokolls.
- * Der Name landet als "type"-Feld im JSON, darum ändert Umbenennen das Protokoll zwischen den Peers.
+ * All message types of the protocol.
+ * The name ends up as the "type" field in the JSON, so renaming one changes the protocol between peers.
  */
 public enum MessageType {
-    LOCK_REQUEST,
-    LOCK_GRANT,
-    LOCK_RELEASE,
-    MOVE_RESULT,
     JOIN_REQUEST,
-    JOIN_ACK
+    JOIN_ACK,
+    PLAYER_FINISHED,
+    PLAYER_LOST,
+    GAME_OVER
 }
