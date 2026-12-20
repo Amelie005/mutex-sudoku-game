@@ -7,6 +7,7 @@ package protocol;
 public enum MessageType {
     JOIN_REQUEST,
     JOIN_ACK,
+    PROGRESS_UPDATE,
     PLAYER_FINISHED,
     PLAYER_LOST,
     GAME_OVER
