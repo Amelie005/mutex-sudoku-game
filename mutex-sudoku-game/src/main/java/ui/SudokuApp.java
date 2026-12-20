@@ -1,11 +1,22 @@
 package ui;
 
+import java.io.IOException;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Random;
+import java.util.Set;
+import java.util.UUID;
+
+import coordination.Resolver;
 import game.Difficulty;
+import game.Puzzle;
 import javafx.application.Application;
+import javafx.application.Platform;
 import javafx.geometry.Insets;
 import javafx.geometry.Pos;
 import javafx.scene.Scene;
 import javafx.scene.control.Button;
+import javafx.scene.control.ComboBox;
 import javafx.scene.control.Label;
 import javafx.scene.control.ToggleButton;
 import javafx.scene.control.ToggleGroup;
@@ -13,23 +24,23 @@ import javafx.scene.layout.BorderPane;
 import javafx.scene.layout.HBox;
 import javafx.scene.layout.VBox;
 import javafx.stage.Stage;
+import network.Discovery;
+import network.PeerManager;
+import network.PeerServer;
+import protocol.Message;
 
-/**
- * Starts the GUI of the sudoku game.
- * Shows the main menu first and switches to the game when the player starts one.
- */
 public class SudokuApp extends Application {
 
-	/** The main window of the application. */
 	private Stage stage;
-
-	/** The scene of the window. Its content is replaced when switching between menu and game. */
 	private Scene scene;
 
-	/**
-	 * Opens the window and shows the main menu.
-	 * @param primaryStage The window created by JavaFX
-	 */
+	private final String ownPeerId = UUID.randomUUID().toString().substring(0, 8);
+	private PeerServer server;
+	private PeerManager peerManager;
+	private Discovery discovery;
+	private Resolver resolver;
+	private SudokuController activeController;
+
 	@Override
 	public void start(Stage primaryStage) {
 		stage = primaryStage;
@@ -42,10 +53,8 @@ public class SudokuApp extends Application {
 		stage.show();
 	}
 
-	/**
-	 * Shows the main menu where the player chooses a difficulty and starts a game.
-	 */
 	private void zeigeMenue() {
+		cleanupNetwork();
 		scene.setOnKeyPressed(null);
 
 		Label titel = new Label("Mutex");
@@ -68,35 +77,170 @@ public class SudokuApp extends Application {
 		}
 		gruppe.getToggles().get(0).setSelected(true);
 
-		Button start = new Button("Spiel starten");
-		start.setPrefWidth(200);
-		start.setStyle("-fx-font-size: 16px;");
-		start.setOnAction(e -> {
-			if (gruppe.getSelectedToggle() == null) {
-				return;
-			}
-			starteSpiel((Difficulty) gruppe.getSelectedToggle().getUserData());
+		Label status = new Label("ID: " + ownPeerId);
+
+		Button soloStart = new Button("Solo starten");
+		soloStart.setPrefWidth(220);
+		soloStart.setOnAction(e -> {
+			Difficulty diff = (Difficulty) gruppe.getSelectedToggle().getUserData();
+			long seed = new Random().nextLong();
+			starteSpiel(Puzzle.generatePuzzle(diff, seed), false, false);
 		});
 
-		VBox menue = new VBox(20, titel, hinweis, schwierigkeiten, start);
+		Button hostStart = new Button("Multiplayer hosten");
+		hostStart.setPrefWidth(220);
+		hostStart.setOnAction(e -> {
+			Difficulty diff = (Difficulty) gruppe.getSelectedToggle().getUserData();
+			starteHost(diff, status);
+		});
+
+		ComboBox<Discovery.GameInfo> gamesBox = new ComboBox<>();
+		gamesBox.setPrefWidth(220);
+
+		Button suchen = new Button("Spiele suchen");
+		suchen.setPrefWidth(105);
+		suchen.setOnAction(e -> sucheSpiele(gamesBox, status));
+
+		Button beitreten = new Button("Beitreten");
+		beitreten.setPrefWidth(105);
+		beitreten.setOnAction(e -> {
+			Discovery.GameInfo selected = gamesBox.getValue();
+			if (selected != null) {
+				treteBei(selected, status);
+			}
+		});
+
+		HBox joinRow = new HBox(10, suchen, beitreten);
+		joinRow.setAlignment(Pos.CENTER);
+
+		VBox menue = new VBox(14, titel, hinweis, schwierigkeiten, soloStart, hostStart, gamesBox, joinRow, status);
 		menue.setAlignment(Pos.CENTER);
-		menue.setPadding(new Insets(40));
-		menue.setPrefSize(500, 400);
+		menue.setPadding(new Insets(30));
+		menue.setPrefSize(520, 440);
 
 		scene.setRoot(menue);
 		stage.sizeToScene();
 	}
 
-	/**
-	 * Starts a new game with the given difficulty.
-	 * A new controller is created for every game, so nothing from the last game is left over.
-	 * @param schwierigkeit The difficulty chosen in the menu
-	 */
-	private void starteSpiel(Difficulty schwierigkeit) {
+	private void starteHost(Difficulty diff, Label status) {
+		long seed = new Random().nextLong();
+		Puzzle puzzle = Puzzle.generatePuzzle(diff, seed);
+
+		PeerManager manager = new PeerManager();
+		Discovery disc = new Discovery();
+		PeerServer srv;
+		try {
+			srv = new PeerServer(0, manager);
+			disc.startAnnouncing(ownPeerId, srv.getPort());
+		} catch (IOException ex) {
+			status.setText("Host-Fehler: " + ex.getMessage());
+			return;
+		}
+
+		this.peerManager = manager;
+		this.discovery = disc;
+		this.server = srv;
+
+		Set<String> allPlayers = new LinkedHashSet<>();
+		allPlayers.add(ownPeerId);
+		this.resolver = new Resolver(allPlayers);
+
+		final SudokuController[] controllerRef = new SudokuController[1];
+		SudokuController controller = buildGameView(puzzle, true, true, msg -> {
+			if (msg instanceof Message.PlayerFinished || msg instanceof Message.PlayerLost) {
+				resolver.handle(msg).ifPresent(gameOver -> {
+					manager.broadcast(gameOver);
+					if (controllerRef[0] != null) {
+						controllerRef[0].handleIncomingMessage(gameOver);
+					}
+				});
+			}
+			manager.broadcast(msg);
+		});
+		controllerRef[0] = controller;
+
+		manager.setOnMessageReceived(msg -> {
+			if (msg instanceof Message.JoinRequest req) {
+				allPlayers.add(req.peerId());
+				resolver = new Resolver(allPlayers);
+				manager.sendTo(req.peerId(), new Message.JoinAck(ownPeerId, seed, diff));
+				return;
+			}
+			if (msg instanceof Message.PlayerFinished || msg instanceof Message.PlayerLost) {
+				resolver.handle(msg).ifPresent(gameOver -> {
+					manager.broadcast(gameOver);
+					controller.handleIncomingMessage(gameOver);
+				});
+			}
+			manager.broadcast(msg);
+			controller.handleIncomingMessage(msg);
+		});
+
+		srv.start();
+		status.setText("Host aktiv auf Port " + srv.getPort());
+	}
+
+	private void sucheSpiele(ComboBox<Discovery.GameInfo> gamesBox, Label status) {
+		status.setText("Suche...");
+		Thread.ofPlatform().daemon().start(() -> {
+			Discovery disc = new Discovery();
+			try {
+				List<Discovery.GameInfo> found = disc.search(1500);
+				Platform.runLater(() -> {
+					gamesBox.getItems().setAll(found);
+					if (!found.isEmpty()) {
+						gamesBox.getSelectionModel().selectFirst();
+					}
+					status.setText("Gefunden: " + found.size());
+				});
+			} catch (IOException ex) {
+				Platform.runLater(() -> status.setText("Suche fehlgeschlagen: " + ex.getMessage()));
+			}
+		});
+	}
+
+	private void treteBei(Discovery.GameInfo target, Label status) {
+		status.setText("Verbinde...");
+		Thread.ofPlatform().daemon().start(() -> {
+			PeerManager manager = new PeerManager();
+			final Puzzle[] puzzleHolder = new Puzzle[1];
+			manager.setOnMessageReceived(msg -> {
+				if (msg instanceof Message.JoinAck ack) {
+					Puzzle p = Puzzle.generatePuzzle(ack.difficulty(), ack.seed());
+					puzzleHolder[0] = p;
+					Platform.runLater(() -> {
+						this.peerManager = manager;
+						buildGameView(p, true, false, m -> manager.broadcast(m));
+					});
+					return;
+				}
+				if (activeController != null) {
+					activeController.handleIncomingMessage(msg);
+				}
+			});
+			try {
+				manager.connectTo(target.address(), target.port(), ownPeerId);
+			} catch (IOException ex) {
+				Platform.runLater(() -> status.setText("Verbindung fehlgeschlagen: " + ex.getMessage()));
+			}
+		});
+	}
+
+	private void starteSpiel(Puzzle puzzle, boolean multiplayer, boolean isHost) {
+		buildGameView(puzzle, multiplayer, isHost, null);
+	}
+
+	private SudokuController buildGameView(
+			Puzzle puzzle,
+			boolean multiplayer,
+			boolean isHost,
+			java.util.function.Consumer<Message> sender) {
 		SudokuController controller = new SudokuController();
+		this.activeController = controller;
+		controller.configureMultiplayer(multiplayer, isHost, ownPeerId, sender);
 
 		BorderPane rahmen = new BorderPane();
-		rahmen.setCenter(controller.createGame(schwierigkeit));
+		rahmen.setCenter(controller.createGame(puzzle));
 		rahmen.setRight(controller.erstelleSeitenleiste());
 		rahmen.setBottom(controller.getStatusleiste());
 		BorderPane.setAlignment(controller.getStatusleiste(), Pos.CENTER);
@@ -109,19 +253,33 @@ public class SudokuApp extends Application {
 		scene.setOnKeyPressed(e -> controller.verarbeiteTaste(e.getCode()));
 		scene.setRoot(rahmen);
 		stage.sizeToScene();
+		return controller;
 	}
 
-	/**
-	 * Returns the German name of a difficulty for the menu buttons.
-	 * @param schwierigkeit The difficulty
-	 * @return The name shown on the button
-	 */
-	private String anzeigeName(Difficulty schwierigkeit) {
-		switch (schwierigkeit.name()) {
-			case "EASY": return "Leicht";
-			case "MEDIUM": return "Mittel";
-			case "HARD": return "Schwer";
-			default: return schwierigkeit.name();
+	private void cleanupNetwork() {
+		if (discovery != null) {
+			discovery.stopAnnouncing();
+			discovery = null;
 		}
+		if (server != null) {
+			server.close();
+			server = null;
+		}
+		if (peerManager != null) {
+			for (String peerId : peerManager.getConnectedPeerIds()) {
+				peerManager.removeConnection(peerId);
+			}
+			peerManager = null;
+		}
+		resolver = null;
+		activeController = null;
+	}
+
+	private String anzeigeName(Difficulty schwierigkeit) {
+		return switch (schwierigkeit) {
+			case EASY -> "Leicht";
+			case MEDIUM -> "Mittel";
+			case HARD -> "Schwer";
+		};
 	}
 }
