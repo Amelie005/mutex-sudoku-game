@@ -12,12 +12,16 @@ import game.Difficulty;
 import game.Puzzle;
 import javafx.application.Application;
 import javafx.application.Platform;
+import javafx.collections.FXCollections;
+import javafx.collections.ObservableList;
 import javafx.geometry.Insets;
 import javafx.geometry.Pos;
 import javafx.scene.Scene;
 import javafx.scene.control.Button;
 import javafx.scene.control.ComboBox;
 import javafx.scene.control.Label;
+import javafx.scene.control.ListCell;
+import javafx.scene.control.ListView;
 import javafx.scene.control.ToggleButton;
 import javafx.scene.control.ToggleGroup;
 import javafx.scene.layout.BorderPane;
@@ -25,6 +29,7 @@ import javafx.scene.layout.HBox;
 import javafx.scene.layout.Region;
 import javafx.scene.layout.VBox;
 import javafx.stage.Stage;
+import javafx.util.StringConverter;
 import network.Discovery;
 import network.PeerManager;
 import network.PeerServer;
@@ -41,6 +46,8 @@ public class SudokuApp extends Application {
 	private Discovery discovery;
 	private Resolver resolver;
 	private SudokuController activeController;
+	private final Set<String> activePlayers = new LinkedHashSet<>();
+	private final ObservableList<String> pendingJoinRequests = FXCollections.observableArrayList();
 
 	@Override
 	public void start(Stage primaryStage) {
@@ -97,6 +104,34 @@ public class SudokuApp extends Application {
 
 		ComboBox<Discovery.GameInfo> gamesBox = new ComboBox<>();
 		gamesBox.setPrefWidth(220);
+		gamesBox.setPromptText("Kein Spiel gewählt");
+
+		StringConverter<Discovery.GameInfo> converter = new StringConverter<>() {
+			@Override
+			public String toString(Discovery.GameInfo info) {
+				return info == null ? "" : info.peerId() + " (" + info.address() + ":" + info.port() + ")";
+			}
+
+			@Override
+			public Discovery.GameInfo fromString(String string) {
+				return null;
+			}
+		};
+		gamesBox.setConverter(converter);
+		gamesBox.setButtonCell(new ListCell<>() {
+			@Override
+			protected void updateItem(Discovery.GameInfo item, boolean empty) {
+				super.updateItem(item, empty);
+				setText(empty || item == null ? gamesBox.getPromptText() : converter.toString(item));
+			}
+		});
+		gamesBox.setCellFactory(lv -> new ListCell<>() {
+			@Override
+			protected void updateItem(Discovery.GameInfo item, boolean empty) {
+				super.updateItem(item, empty);
+				setText(empty || item == null ? null : converter.toString(item));
+			}
+		});
 
 		Button suchen = new Button("Spiele suchen");
 		suchen.setPrefWidth(105);
@@ -146,12 +181,22 @@ public class SudokuApp extends Application {
 		this.discovery = disc;
 		this.server = srv;
 
-		Set<String> allPlayers = new LinkedHashSet<>();
-		allPlayers.add(ownPeerId);
-		this.resolver = new Resolver(allPlayers);
+		activePlayers.clear();
+		activePlayers.add(ownPeerId);
+		pendingJoinRequests.clear();
+		this.resolver = new Resolver(activePlayers);
 
 		final SudokuController[] controllerRef = new SudokuController[1];
-		SudokuController controller = buildGameView(puzzle, true, true, msg -> {
+
+		manager.setOnMessageReceived(msg -> {
+			if (msg instanceof Message.JoinRequest req) {
+				Platform.runLater(() -> {
+					if (!activePlayers.contains(req.peerId()) && !pendingJoinRequests.contains(req.peerId())) {
+						pendingJoinRequests.add(req.peerId());
+					}
+				});
+				return;
+			}
 			if (msg instanceof Message.PlayerFinished || msg instanceof Message.PlayerLost) {
 				resolver.handle(msg).ifPresent(gameOver -> {
 					manager.broadcast(gameOver);
@@ -161,28 +206,98 @@ public class SudokuApp extends Application {
 				});
 			}
 			manager.broadcast(msg);
-		});
-		controllerRef[0] = controller;
-
-		manager.setOnMessageReceived(msg -> {
-			if (msg instanceof Message.JoinRequest req) {
-				allPlayers.add(req.peerId());
-				resolver = new Resolver(allPlayers);
-				manager.sendTo(req.peerId(), new Message.JoinAck(ownPeerId, seed, diff));
-				return;
+			if (controllerRef[0] != null) {
+				controllerRef[0].handleIncomingMessage(msg);
 			}
-			if (msg instanceof Message.PlayerFinished || msg instanceof Message.PlayerLost) {
-				resolver.handle(msg).ifPresent(gameOver -> {
-					manager.broadcast(gameOver);
-					controller.handleIncomingMessage(gameOver);
-				});
-			}
-			manager.broadcast(msg);
-			controller.handleIncomingMessage(msg);
 		});
 
 		srv.start();
-		status.setText("Host aktiv auf Port " + srv.getPort());
+		zeigeWarteraum(diff, seed, srv.getPort(), manager, puzzle, controllerRef);
+	}
+
+	private void zeigeWarteraum(
+			Difficulty diff,
+			long seed,
+			int port,
+			PeerManager manager,
+			Puzzle puzzle,
+			SudokuController[] controllerRef) {
+		scene.setOnKeyPressed(null);
+
+		Label titel = new Label("Warteraum");
+		titel.setStyle("-fx-font-size: 28px; -fx-font-weight: bold;");
+
+		Label info = new Label("Host-ID: " + ownPeerId + " | Port: " + port + " | Schwierigkeit: " + anzeigeName(diff));
+		Label anfrageLabel = new Label("Eingehende Beitrittsanfragen:");
+
+		ListView<String> anfragenListe = new ListView<>(pendingJoinRequests);
+		anfragenListe.setPrefHeight(160);
+		anfragenListe.setPrefWidth(320);
+
+		Label roomStatus = new Label("Warte auf Beitrittsanfragen.");
+
+		Button annehmen = new Button("Annehmen & Spiel starten");
+		annehmen.setPrefWidth(220);
+		annehmen.setOnAction(e -> {
+			String selectedPeerId = anfragenListe.getSelectionModel().getSelectedItem();
+			if (selectedPeerId == null && !pendingJoinRequests.isEmpty()) {
+				selectedPeerId = pendingJoinRequests.get(0);
+			}
+			if (selectedPeerId == null) {
+				roomStatus.setText("Keine Anfrage ausgewählt.");
+				return;
+			}
+
+			if (discovery != null) {
+				discovery.stopAnnouncing();
+				discovery = null;
+			}
+
+			pendingJoinRequests.remove(selectedPeerId);
+			activePlayers.add(selectedPeerId);
+			resolver = new Resolver(activePlayers);
+
+			SudokuController controller = buildGameView(puzzle, true, true, msg -> {
+				if (msg instanceof Message.PlayerFinished || msg instanceof Message.PlayerLost) {
+					resolver.handle(msg).ifPresent(gameOver -> {
+						manager.broadcast(gameOver);
+						if (controllerRef[0] != null) {
+							controllerRef[0].handleIncomingMessage(gameOver);
+						}
+					});
+				}
+				manager.broadcast(msg);
+			});
+			controllerRef[0] = controller;
+
+			manager.sendTo(selectedPeerId, new Message.JoinAck(ownPeerId, seed, diff));
+		});
+
+		Button ablehnen = new Button("Ablehnen");
+		ablehnen.setPrefWidth(105);
+		ablehnen.setOnAction(e -> {
+			String selectedPeerId = anfragenListe.getSelectionModel().getSelectedItem();
+			if (selectedPeerId != null) {
+				pendingJoinRequests.remove(selectedPeerId);
+				manager.removeConnection(selectedPeerId);
+				roomStatus.setText("Anfrage von " + selectedPeerId + " abgelehnt.");
+			}
+		});
+
+		Button abbrechen = new Button("Abbrechen");
+		abbrechen.setPrefWidth(105);
+		abbrechen.setOnAction(e -> zeigeMenue());
+
+		HBox actions = new HBox(10, ablehnen, abbrechen);
+		actions.setAlignment(Pos.CENTER);
+
+		VBox warteraum = new VBox(14, titel, info, anfrageLabel, anfragenListe, annehmen, actions, roomStatus);
+		warteraum.setAlignment(Pos.CENTER);
+		warteraum.setPadding(new Insets(30));
+		warteraum.setPrefSize(520, 440);
+
+		scene.setRoot(warteraum);
+		stage.sizeToScene();
 	}
 
 	private void sucheSpiele(ComboBox<Discovery.GameInfo> gamesBox, Label status) {
@@ -205,7 +320,7 @@ public class SudokuApp extends Application {
 	}
 
 	private void treteBei(Discovery.GameInfo target, Label status) {
-		status.setText("Verbinde...");
+		status.setText("Warte auf Annahme durch Host...");
 		Thread.ofPlatform().daemon().start(() -> {
 			PeerManager manager = new PeerManager();
 			manager.setOnMessageReceived(msg -> {
@@ -274,6 +389,8 @@ public class SudokuApp extends Application {
 			}
 			peerManager = null;
 		}
+		pendingJoinRequests.clear();
+		activePlayers.clear();
 		resolver = null;
 		activeController = null;
 	}
