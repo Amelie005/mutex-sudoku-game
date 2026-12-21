@@ -1,9 +1,14 @@
 package ui;
 
+import java.util.HashMap;
+import java.util.Map;
+import java.util.Random;
+import java.util.function.Consumer;
+
 import game.Difficulty;
 import game.Puzzle;
 import game.SudokuGame;
-import java.util.Random;
+import javafx.application.Platform;
 import javafx.geometry.Insets;
 import javafx.geometry.Pos;
 import javafx.scene.control.Button;
@@ -14,50 +19,54 @@ import javafx.scene.input.KeyCode;
 import javafx.scene.layout.GridPane;
 import javafx.scene.layout.StackPane;
 import javafx.scene.layout.VBox;
+import protocol.Message;
 
-/**
- * Controller for the game screen.
- * Builds the board and the side panel and reacts to clicks and key presses.
- */
 public class SudokuController {
 
-	/** The game that is currently played. */
 	private SudokuGame spiel;
-
-	/** The 81 cells of the board. */
 	private final StackPane[][] zellen = new StackPane[9][9];
-
-	/** The label for the big number of each cell. */
 	private final Label[][] werte = new Label[9][9];
-
-	/** The small note labels of each cell, index 1-9 is used. */
 	private final Label[][][] notizen = new Label[9][9][10];
 
-	/** Row of the selected cell, -1 if no cell is selected. */
 	private int gewaehlteZeile = -1;
-
-	/** Column of the selected cell, -1 if no cell is selected. */
 	private int gewaehlteSpalte = -1;
-
-	/** True if numbers are entered as notes. */
 	private boolean notizModus = false;
 
-	/** Shows the number of mistakes or if the game is won or lost. */
+	private boolean multiplayer = false;
+	private boolean isHost = false;
+	private String ownPeerId;
+	private Consumer<Message> outboundSender;
+	private String gameOverWinnerId;
+	private boolean gameOverReceived = false;
+
+	private final Map<String, Integer> opponentProgress = new HashMap<>();
+
 	private final Label statusLabel = new Label("Fehler: 0/3");
-
-	/** Shows how many cells are filled in correctly. */
 	private final ProgressBar fortschrittBalken = new ProgressBar(0);
-
-	/** Text above the progress bar. */
 	private final Label fortschrittLabel = new Label();
+	private final ProgressBar gegnerFortschrittBalken = new ProgressBar(0);
+	private final Label gegnerFortschrittLabel = new Label("Gegner: 0/81");
 
-	/**
-	 * Creates a new game with a random puzzle and builds the board.
-	 * @param schwierigkeit The difficulty of the puzzle
-	 * @return The board with all 81 cells
-	 */
+	public void configureMultiplayer(
+			boolean multiplayer,
+			boolean isHost,
+			String ownPeerId,
+			Consumer<Message> outboundSender) {
+		this.multiplayer = multiplayer;
+		this.isHost = isHost;
+		this.ownPeerId = ownPeerId;
+		this.outboundSender = outboundSender;
+		this.gameOverReceived = false;
+		this.gameOverWinnerId = null;
+		this.opponentProgress.clear();
+		aktualisiereSichtbarkeitGegner();
+	}
+
 	public GridPane createGame(Difficulty schwierigkeit) {
-		Puzzle raetsel = Puzzle.generatePuzzle(schwierigkeit, new Random().nextInt(1000000));
+		return createGame(Puzzle.generatePuzzle(schwierigkeit, new Random().nextInt(1000000)));
+	}
+
+	public GridPane createGame(Puzzle raetsel) {
 		spiel = new SudokuGame(raetsel);
 
 		GridPane spielfeld = new GridPane();
@@ -68,16 +77,11 @@ public class SudokuController {
 				spielfeld.add(erstelleZelle(i, j), j, i);
 			}
 		}
+		aktualisiereFortschritt();
+		aktualisiereStatus();
 		return spielfeld;
 	}
 
-	/**
-	 * Builds one cell of the board.
-	 * A cell contains the big number and a 3x3 grid for the notes, only one of them is filled at a time.
-	 * @param i The row index (0-8)
-	 * @param j The column index (0-8)
-	 * @return The finished cell
-	 */
 	private StackPane erstelleZelle(int i, int j) {
 		GridPane notizRaster = new GridPane();
 		notizRaster.setAlignment(Pos.CENTER);
@@ -112,26 +116,12 @@ public class SudokuController {
 		return zelle;
 	}
 
-	/**
-	 * Shows the current number, notes and colors of a cell.
-	 * All values are taken from the game.
-	 * @param i The row index (0-8)
-	 * @param j The column index (0-8)
-	 */
 	private void aktualisiereZelle(int i, int j) {
 		int zahl = spiel.value(i, j);
-		if (zahl == 0) {
-			werte[i][j].setText("");
-		} else {
-			werte[i][j].setText("" + zahl);
-		}
+		werte[i][j].setText(zahl == 0 ? "" : String.valueOf(zahl));
 
 		for (int n = 1; n <= 9; n++) {
-			if (spiel.hasNote(i, j, n)) {
-				notizen[i][j][n].setText("" + n);
-			} else {
-				notizen[i][j][n].setText("");
-			}
+			notizen[i][j][n].setText(spiel.hasNote(i, j, n) ? String.valueOf(n) : "");
 		}
 
 		boolean gewaehlt = (i == gewaehlteZeile && j == gewaehlteSpalte);
@@ -139,10 +129,6 @@ public class SudokuController {
 		werte[i][j].setStyle(wertStyle(i, j));
 	}
 
-	/**
-	 * Updates all 81 cells.
-	 * Needed after placing a correct number, because the game then also removes notes in other cells.
-	 */
 	private void aktualisiereAlleZellen() {
 		for (int i = 0; i < 9; i++) {
 			for (int j = 0; j < 9; j++) {
@@ -151,52 +137,32 @@ public class SudokuController {
 		}
 	}
 
-	/**
-	 * Returns the style of a cell: thin borders, thick borders around the 3x3 blocks
-	 * and a blue background if the cell is selected.
-	 * @param i The row index (0-8)
-	 * @param j The column index (0-8)
-	 * @param gewaehlt True if the cell is selected
-	 * @return The CSS style of the cell
-	 */
 	private String zellenStyle(int i, int j, boolean gewaehlt) {
-		int rechts = 1;
-		int unten = 1;
-		if (j == 2 || j == 5) { rechts = 3; }
-		if (i == 2 || i == 5) { unten = 3; }
+		int rechts = (j == 2 || j == 5) ? 3 : 1;
+		int unten = (i == 2 || i == 5) ? 3 : 1;
 		String style = "-fx-border-color: gray; -fx-border-width: 1 " + rechts + " " + unten + " 1;";
-
 		if (gewaehlt) {
-			style = style + " -fx-background-color: #cfe8ff;";
+			style += " -fx-background-color: #cfe8ff;";
 		}
 		return style;
 	}
 
-	/**
-	 * Returns the style of the number in a cell.
-	 * Given numbers are bold, wrong numbers are red and own correct numbers are blue.
-	 * @param i The row index (0-8)
-	 * @param j The column index (0-8)
-	 * @return The CSS style of the number
-	 */
 	private String wertStyle(int i, int j) {
 		String style = "-fx-font-size: 20px;";
 		if (spiel.isGiven(i, j)) {
-			style = style + " -fx-font-weight: bold; -fx-text-fill: black;";
+			style += " -fx-font-weight: bold; -fx-text-fill: black;";
 		} else if (spiel.isWrong(i, j)) {
-			style = style + " -fx-text-fill: red;";
+			style += " -fx-text-fill: red;";
 		} else {
-			style = style + " -fx-text-fill: #1a5fb4;";
+			style += " -fx-text-fill: #1a5fb4;";
 		}
 		return style;
 	}
 
-	/**
-	 * Handles a key press.
-	 * The keys 1-9 set a number, backspace and delete clear the selected cell.
-	 * @param code The pressed key
-	 */
 	public void verarbeiteTaste(KeyCode code) {
+		if (eingabeGesperrt()) {
+			return;
+		}
 		if (code == KeyCode.BACK_SPACE || code == KeyCode.DELETE) {
 			loescheZelle();
 			return;
@@ -218,13 +184,8 @@ public class SudokuController {
 		setzeZahl(zahl);
 	}
 
-	/**
-	 * Sets a number or a note in the selected cell, depending on the note mode.
-	 * Used by the keyboard and by the number pad.
-	 * @param zahl The number to set (1-9)
-	 */
 	public void setzeZahl(int zahl) {
-		if (gewaehlteZeile == -1) {
+		if (gewaehlteZeile == -1 || eingabeGesperrt()) {
 			return;
 		}
 
@@ -234,18 +195,23 @@ public class SudokuController {
 			return;
 		}
 
-		spiel.place(gewaehlteZeile, gewaehlteSpalte, zahl);
+		SudokuGame.PlaceResult result = spiel.place(gewaehlteZeile, gewaehlteSpalte, zahl);
 		aktualisiereAlleZellen();
 		aktualisiereStatus();
 		aktualisiereFortschritt();
+
+		if (multiplayer && outboundSender != null && result != SudokuGame.PlaceResult.REJECTED) {
+			outboundSender.accept(new Message.ProgressUpdate(ownPeerId, spiel.correctCount(), spiel.mistakes()));
+			if (spiel.status() == SudokuGame.Status.WON) {
+				outboundSender.accept(new Message.PlayerFinished(ownPeerId, System.currentTimeMillis()));
+			} else if (spiel.status() == SudokuGame.Status.LOST) {
+				outboundSender.accept(new Message.PlayerLost(ownPeerId));
+			}
+		}
 	}
 
-	/**
-	 * Clears a wrong number or the notes of the selected cell.
-	 * Used by the keyboard and by the delete button.
-	 */
 	public void loescheZelle() {
-		if (gewaehlteZeile == -1) {
+		if (gewaehlteZeile == -1 || eingabeGesperrt()) {
 			return;
 		}
 
@@ -254,51 +220,84 @@ public class SudokuController {
 		}
 	}
 
-	/**
-	 * Updates the status label with the number of mistakes,
-	 * or shows that the game is won or lost.
-	 */
+	public void handleIncomingMessage(Message message) {
+		if (!multiplayer) {
+			return;
+		}
+		Platform.runLater(() -> {
+			switch (message) {
+				case Message.ProgressUpdate update -> {
+					int clamped = Math.max(0, Math.min(81, update.correctCount()));
+					opponentProgress.put(update.peerId(), clamped);
+					aktualisiereGegnerFortschritt(update.peerId(), clamped, update.mistakes());
+				}
+				case Message.GameOver gameOver -> {
+					gameOverReceived = true;
+					gameOverWinnerId = gameOver.winnerId();
+					aktualisiereStatus();
+				}
+				default -> {
+				}
+			}
+		});
+	}
+
+	private void aktualisiereGegnerFortschritt(String peerId, int correctCount, int mistakes) {
+		gegnerFortschrittLabel.setText("Gegner (" + peerId + "): " + correctCount + "/81 (Fehler: " + mistakes + ")");
+		gegnerFortschrittBalken.setProgress(correctCount / 81.0);
+	}
+
+	private boolean eingabeGesperrt() {
+		return spiel.status() == SudokuGame.Status.WON
+				|| spiel.status() == SudokuGame.Status.LOST
+				|| gameOverReceived;
+	}
+
 	private void aktualisiereStatus() {
+		if (multiplayer && gameOverReceived) {
+			if (gameOverWinnerId == null) {
+				statusLabel.setText("Unentschieden / Alle ausgeschieden.");
+			} else if (gameOverWinnerId.equals(ownPeerId)) {
+				statusLabel.setText("Gewonnen!");
+			} else {
+				statusLabel.setText("Verloren! Sieger: " + gameOverWinnerId);
+			}
+			return;
+		}
 		if (spiel.status() == SudokuGame.Status.LOST) {
 			statusLabel.setText("Verloren! (" + SudokuGame.MAX_MISTAKES + " Fehler)");
 		} else if (spiel.status() == SudokuGame.Status.WON) {
-			statusLabel.setText("Gewonnen!");
+			statusLabel.setText(isHost ? "Gewonnen! (Warte auf Bestätigung)" : "Fertig! Warte auf Host-Entscheidung...");
 		} else {
 			statusLabel.setText("Fehler: " + spiel.mistakes() + "/" + SudokuGame.MAX_MISTAKES);
 		}
 	}
 
-	/**
-	 * Updates the progress bar and its text.
-	 * Given numbers count as correct as well.
-	 */
 	private void aktualisiereFortschritt() {
 		int richtig = spiel.correctCount();
-		fortschrittLabel.setText("Fortschritt: " + richtig + "/81");
+		fortschrittLabel.setText("Eigener Fortschritt: " + richtig + "/81");
 		fortschrittBalken.setProgress(richtig / 81.0);
 	}
 
-	/**
-	 * Returns the status label so it can be placed in the window.
-	 * @return The status label
-	 */
+	private void aktualisiereSichtbarkeitGegner() {
+		gegnerFortschrittLabel.setVisible(multiplayer);
+		gegnerFortschrittLabel.setManaged(multiplayer);
+		gegnerFortschrittBalken.setVisible(multiplayer);
+		gegnerFortschrittBalken.setManaged(multiplayer);
+	}
+
 	public Label getStatusleiste() {
 		statusLabel.setStyle("-fx-font-size: 18px; -fx-padding: 10;");
 		return statusLabel;
 	}
 
-	/**
-	 * Builds the side panel with the progress bar, the note mode button,
-	 * the number pad and the delete button.
-	 * @return The side panel
-	 */
 	public VBox erstelleSeitenleiste() {
 		GridPane ziffernfeld = new GridPane();
 		ziffernfeld.setHgap(8);
 		ziffernfeld.setVgap(8);
 
 		for (int k = 1; k <= 9; k++) {
-			Button knopf = new Button("" + k);
+			Button knopf = new Button(String.valueOf(k));
 			knopf.setPrefSize(64, 64);
 			knopf.setStyle("-fx-font-size: 22px;");
 			int zahl = k;
@@ -316,17 +315,24 @@ public class SudokuController {
 		notizKnopf.setStyle("-fx-font-size: 16px;");
 		notizKnopf.setOnAction(e -> {
 			notizModus = notizKnopf.isSelected();
-			if (notizModus) {
-				notizKnopf.setText("Notizmodus: an");
-			} else {
-				notizKnopf.setText("Notizmodus: aus");
-			}
+			notizKnopf.setText(notizModus ? "Notizmodus: an" : "Notizmodus: aus");
 		});
 
 		fortschrittBalken.setPrefWidth(208);
+		gegnerFortschrittBalken.setPrefWidth(208);
 		aktualisiereFortschritt();
+		aktualisiereSichtbarkeitGegner();
 
-		VBox seitenleiste = new VBox(12, fortschrittLabel, fortschrittBalken, notizKnopf, ziffernfeld, loeschen);
+		VBox seitenleiste = new VBox(
+				12,
+				fortschrittLabel,
+				fortschrittBalken,
+				gegnerFortschrittLabel,
+				gegnerFortschrittBalken,
+				notizKnopf,
+				ziffernfeld,
+				loeschen
+		);
 		seitenleiste.setAlignment(Pos.CENTER);
 		seitenleiste.setPadding(new Insets(20));
 		return seitenleiste;

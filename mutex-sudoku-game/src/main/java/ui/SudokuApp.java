@@ -22,6 +22,7 @@ import javafx.scene.control.ToggleButton;
 import javafx.scene.control.ToggleGroup;
 import javafx.scene.layout.BorderPane;
 import javafx.scene.layout.HBox;
+import javafx.scene.layout.Region;
 import javafx.scene.layout.VBox;
 import javafx.stage.Stage;
 import network.Discovery;
@@ -116,7 +117,11 @@ public class SudokuApp extends Application {
 		VBox menue = new VBox(14, titel, hinweis, schwierigkeiten, soloStart, hostStart, gamesBox, joinRow, status);
 		menue.setAlignment(Pos.CENTER);
 		menue.setPadding(new Insets(30));
+		menue.setMinHeight(Region.USE_PREF_SIZE);
 		menue.setPrefSize(520, 440);
+
+		stage.setMinWidth(540);
+		stage.setMinHeight(480);
 
 		scene.setRoot(menue);
 		stage.sizeToScene();
@@ -203,14 +208,12 @@ public class SudokuApp extends Application {
 		status.setText("Verbinde...");
 		Thread.ofPlatform().daemon().start(() -> {
 			PeerManager manager = new PeerManager();
-			final Puzzle[] puzzleHolder = new Puzzle[1];
 			manager.setOnMessageReceived(msg -> {
 				if (msg instanceof Message.JoinAck ack) {
 					Puzzle p = Puzzle.generatePuzzle(ack.difficulty(), ack.seed());
-					puzzleHolder[0] = p;
 					Platform.runLater(() -> {
 						this.peerManager = manager;
-						buildGameView(p, true, false, m -> manager.broadcast(m));
+						buildGameView(p, true, false, manager::broadcast);
 					});
 					return;
 				}
